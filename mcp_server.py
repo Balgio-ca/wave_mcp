@@ -510,6 +510,80 @@ class WaveClient:
             raise Exception(f"GraphQL errors: {result['errors']}")
         return result["data"]["invoicePaymentCreateManual"]
 
+    async def get_invoice_items(self, business_id: str, invoice_id: str) -> Dict[str, Any]:
+        """An invoice with its line items (product, description, quantity, unit price, taxes)."""
+        query = """
+        query($businessId: ID!, $invoiceId: ID!) {
+            business(id: $businessId) {
+                invoice(id: $invoiceId) {
+                    id invoiceNumber status
+                    customer { name }
+                    total { value } amountDue { value } amountPaid { value }
+                    items {
+                        product { id name }
+                        description quantity unitPrice
+                        subtotal { value }
+                        taxes { salesTax { id name } amount { value } }
+                    }
+                }
+            }
+        }
+        """
+        result = await self._make_request(query, {"businessId": business_id, "invoiceId": invoice_id})
+        if result.get("errors"):
+            raise Exception(f"GraphQL errors: {result['errors']}")
+        return result["data"]["business"]["invoice"]
+
+    async def get_products(self, business_id: str) -> List[Dict[str, Any]]:
+        """Products and services of the business (sold items only, archived ones excluded)."""
+        products, page = [], 1
+        while True:
+            query = """
+            query($businessId: ID!, $page: Int!) {
+                business(id: $businessId) {
+                    products(page: $page, pageSize: 50) {
+                        pageInfo { currentPage totalPages }
+                        edges { node { id name isArchived isSold } }
+                    }
+                }
+            }
+            """
+            result = await self._make_request(query, {"businessId": business_id, "page": page})
+            if result.get("errors"):
+                raise Exception(f"GraphQL errors: {result['errors']}")
+            data = result["data"]["business"]["products"]
+            products += [e["node"] for e in data["edges"] if not e["node"]["isArchived"] and e["node"]["isSold"]]
+            if data["pageInfo"]["currentPage"] >= data["pageInfo"]["totalPages"]:
+                return products
+            page += 1
+
+    async def get_sales_taxes(self, business_id: str) -> List[Dict[str, Any]]:
+        query = """
+        query($businessId: ID!) {
+            business(id: $businessId) { salesTaxes(page: 1, pageSize: 50) { edges { node { id name abbreviation isArchived } } } }
+        }
+        """
+        result = await self._make_request(query, {"businessId": business_id})
+        if result.get("errors"):
+            raise Exception(f"GraphQL errors: {result['errors']}")
+        return [e["node"] for e in result["data"]["business"]["salesTaxes"]["edges"] if not e["node"]["isArchived"]]
+
+    async def patch_invoice_items(self, invoice_id: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Replace ALL the line items of an invoice (Wave's invoicePatch replaces the whole list)."""
+        mutation = """
+        mutation($input: InvoicePatchInput!) {
+            invoicePatch(input: $input) {
+                didSucceed
+                inputErrors { code message path }
+                invoice { id invoiceNumber total { value } amountDue { value } }
+            }
+        }
+        """
+        result = await self._make_request(mutation, {"input": {"id": invoice_id, "items": items}})
+        if result.get("errors"):
+            raise Exception(f"GraphQL errors: {result['errors']}")
+        return result["data"]["invoicePatch"]
+
     async def find_invoice_id(self, business_id: str, invoice_number: str) -> Optional[str]:
         """Resolve an invoice number to its Wave ID."""
         for edge in await self.get_invoices(business_id):
@@ -1164,6 +1238,28 @@ async def handle_list_tools() -> list[Tool]:
             }
         ),
         Tool(
+            name="add_invoice_line",
+            description=("Add a line (e.g. late fees) to an EXISTING invoice. Without confirm=true it only previews: current "
+                         "lines, the new line and the new total, nothing is changed. With confirm=true it patches the invoice "
+                         "(Wave replaces all lines, so the existing ones are sent back unchanged with their taxes), then "
+                         "re-reads it to check the old lines are intact. Show the preview to the user and get their explicit "
+                         "yes before calling it again with confirm=true."),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_number": {"type": "string", "description": "Invoice number, e.g. '214'"},
+                    "unit_price": {"type": "string", "description": "Price of the new line, before taxes, e.g. '34.49'"},
+                    "description": {"type": "string", "description": "Line description, e.g. 'Frais de retard : 15 jours à 18 % par année'"},
+                    "product_name": {"type": "string", "description": "Existing Wave product (default 'Frais de retard')"},
+                    "quantity": {"type": "string", "description": "Optional, default '1'"},
+                    "tax_names": {"type": "array", "items": {"type": "string"}, "description": "Sales taxes to apply to the new line (e.g. ['TPS','TVQ']); default none"},
+                    "confirm": {"type": "boolean", "description": "false (default): preview only. true: change the invoice."}
+                },
+                "required": ["invoice_number", "unit_price", "description"],
+                "additionalProperties": False
+            }
+        ),
+        Tool(
             name="debug_accounts",
             description="Debug tool: List ALL accounts with their types and subtypes to help diagnose account detection issues",
             inputSchema={
@@ -1688,6 +1784,63 @@ async def handle_call_tool(name: str, arguments: dict) -> list[TextContent]:
                 pay = out.get("invoicePayment") or {}
                 return [TextContent(type="text", text=f"✅ Payment recorded on invoice {invoice_number}: {pay.get('amount')} on {pay.get('paymentDate')} ({pay.get('paymentMethod')}) into {account['name']}. Payment ID: `{pay.get('id')}`")]
             return [TextContent(type="text", text=f"❌ Wave refused the payment: {out.get('inputErrors')}")]
+
+        elif name == "add_invoice_line":
+            if not wave_client.business_id:
+                return [TextContent(type="text", text="Error: No business selected. Use set_business tool first.")]
+            from decimal import Decimal, InvalidOperation
+            number = str(arguments["invoice_number"])
+            try:
+                price = Decimal(str(arguments["unit_price"]).replace(",", ".").replace("$", "").strip())
+                qty = Decimal(str(arguments.get("quantity") or "1").replace(",", "."))
+            except InvalidOperation:
+                return [TextContent(type="text", text="❌ unit_price and quantity must be numbers.")]
+            if price <= 0 or qty <= 0:
+                return [TextContent(type="text", text="❌ unit_price and quantity must be positive.")]
+            invoice_id = await wave_client.find_invoice_id(wave_client.business_id, number)
+            if not invoice_id:
+                return [TextContent(type="text", text=f"❌ Invoice {number} not found.")]
+            inv = await wave_client.get_invoice_items(wave_client.business_id, invoice_id)
+            if inv["status"] in ("DRAFT",):
+                return [TextContent(type="text", text=f"❌ Invoice {number} is a draft: edit it in Wave instead.")]
+            wanted = (arguments.get("product_name") or "Frais de retard").strip().lower()
+            products = [p for p in await wave_client.get_products(wave_client.business_id) if p["name"].strip().lower() == wanted]
+            if not products:
+                return [TextContent(type="text", text=f"❌ Product '{arguments.get('product_name') or 'Frais de retard'}' not found in Wave. Create it once (Products & Services), then try again.")]
+            taxes = []
+            if arguments.get("tax_names"):
+                known = await wave_client.get_sales_taxes(wave_client.business_id)
+                for t in arguments["tax_names"]:
+                    m = [x for x in known if t.strip().lower() in ((x.get("abbreviation") or "").lower(), x["name"].lower())]
+                    if not m:
+                        return [TextContent(type="text", text=f"❌ Sales tax '{t}' not found. Available: {', '.join((x.get('abbreviation') or x['name']) for x in known)}")]
+                    taxes.append({"salesTaxId": m[0]["id"]})
+
+            def as_input(it):
+                out = {"productId": it["product"]["id"], "quantity": str(it["quantity"]), "unitPrice": str(it["unitPrice"]),
+                       "taxes": [{"salesTaxId": t["salesTax"]["id"], **({"amount": str(t["amount"]["value"])} if t.get("amount") else {})}
+                                 for t in it.get("taxes") or []]}
+                if it.get("description"):
+                    out["description"] = it["description"]
+                return out
+
+            old_items = [as_input(it) for it in inv["items"]]
+            new_line = {"productId": products[0]["id"], "description": arguments["description"], "quantity": str(qty),
+                        "unitPrice": str(price), "taxes": taxes}
+            lines = "\n".join(f"  - {it['product']['name']} : {it['quantity']} × {it['unitPrice']} $" + (f" ({it['description']})" if it.get("description") else "")
+                              + (" + " + ", ".join(t['salesTax']['name'] for t in it['taxes']) if it.get("taxes") else "") for it in inv["items"])
+            head = (f"Invoice {number} ({inv['customer']['name']}, {inv['status']}) — total {inv['total']['value']} $, due {inv['amountDue']['value']} $\n"
+                    f"Current lines:\n{lines}\nNew line: {products[0]['name']} : {qty} × {price} $ ({arguments['description']})"
+                    + (f" + {', '.join(arguments['tax_names'])}" if arguments.get('tax_names') else " (no tax)"))
+            if not arguments.get("confirm"):
+                return [TextContent(type="text", text=f"👀 PREVIEW, nothing changed.\n{head}\n\nCall again with confirm=true, after the user's explicit yes, to change the invoice.")]
+            out = await wave_client.patch_invoice_items(invoice_id, old_items + [new_line])
+            if not out.get("didSucceed"):
+                return [TextContent(type="text", text=f"❌ Wave refused the change, nothing was modified: {out.get('inputErrors')}")]
+            after = await wave_client.get_invoice_items(wave_client.business_id, invoice_id)
+            kept = [as_input(it) for it in after["items"][:len(old_items)]] == old_items
+            return [TextContent(type="text", text=(f"✅ Line added to invoice {number}. New total {after['total']['value']} $, due {after['amountDue']['value']} $."
+                                                   + ("" if kept else "\n⚠️ The old lines do not read back identical: check the invoice in Wave.")))]
 
         elif name == "download_invoice_pdf":
             if not wave_client.business_id:
