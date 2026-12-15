@@ -441,6 +441,82 @@ class WaveClient:
 
         return all_invoices
 
+    async def get_invoice_payments(self, business_id: str, invoice_id: str) -> Dict[str, Any]:
+        """Get an invoice with its recorded payments."""
+        query = """
+        query($businessId: ID!, $invoiceId: ID!) {
+            business(id: $businessId) {
+                invoice(id: $invoiceId) {
+                    id
+                    invoiceNumber
+                    status
+                    customer { name }
+                    total { value }
+                    amountDue { value }
+                    payments {
+                        id
+                        paymentDate
+                        amount
+                        paymentMethod
+                        paymentProvider
+                        origin
+                        memo
+                        createdAt
+                        active
+                        account { name }
+                    }
+                }
+            }
+        }
+        """
+        result = await self._make_request(query, {"businessId": business_id, "invoiceId": invoice_id})
+        if result.get("errors"):
+            raise Exception(f"GraphQL errors: {result['errors']}")
+        return result["data"]["business"]["invoice"]
+
+    async def delete_invoice_payment(self, payment_id: str) -> Dict[str, Any]:
+        """Delete a manually recorded invoice payment."""
+        mutation = """
+        mutation($input: InvoicePaymentDeleteInput!) {
+            invoicePaymentDelete(input: $input) {
+                didSucceed
+                inputErrors { code message path }
+            }
+        }
+        """
+        result = await self._make_request(mutation, {"input": {"id": payment_id}})
+        if result.get("errors"):
+            raise Exception(f"GraphQL errors: {result['errors']}")
+        return result["data"]["invoicePaymentDelete"]
+
+    async def record_invoice_payment(self, invoice_id: str, account_id: str, amount: str,
+                                     payment_date: str, payment_method: str, memo: Optional[str] = None) -> Dict[str, Any]:
+        """Record a manual payment on an invoice."""
+        mutation = """
+        mutation($input: InvoicePaymentCreateManualInput!) {
+            invoicePaymentCreateManual(input: $input) {
+                didSucceed
+                inputErrors { code message path }
+                invoicePayment { id paymentDate amount paymentMethod }
+            }
+        }
+        """
+        inp = {"invoiceId": invoice_id, "paymentAccountId": account_id, "amount": amount,
+               "paymentDate": payment_date, "paymentMethod": payment_method, "exchangeRate": "1"}
+        if memo:
+            inp["memo"] = memo
+        result = await self._make_request(mutation, {"input": inp})
+        if result.get("errors"):
+            raise Exception(f"GraphQL errors: {result['errors']}")
+        return result["data"]["invoicePaymentCreateManual"]
+
+    async def find_invoice_id(self, business_id: str, invoice_number: str) -> Optional[str]:
+        """Resolve an invoice number to its Wave ID."""
+        for edge in await self.get_invoices(business_id):
+            if str(edge["node"].get("invoiceNumber")) == str(invoice_number):
+                return edge["node"]["id"]
+        return None
+
     async def download_invoice_pdf(self, pdf_url: str, output_path: str) -> str:
         """Download an invoice PDF from its Wave pdfUrl to a local file.
 
@@ -1047,6 +1123,47 @@ async def handle_list_tools() -> list[Tool]:
             }
         ),
         Tool(
+            name="list_invoice_payments",
+            description="List the payments recorded on one invoice (payment ID, date, amount, method, source). Use before delete_invoice_payment.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_number": {"type": "string", "description": "Invoice number, e.g. '219'"}
+                },
+                "required": ["invoice_number"],
+                "additionalProperties": False
+            }
+        ),
+        Tool(
+            name="delete_invoice_payment",
+            description="Delete a manually recorded payment from an invoice (fixes a payment entered by mistake). The invoice balance goes back up by the payment amount. Payments made through Wave online payments cannot be deleted. Get the payment ID from list_invoice_payments.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "payment_id": {"type": "string", "description": "Invoice payment ID from list_invoice_payments"}
+                },
+                "required": ["payment_id"],
+                "additionalProperties": False
+            }
+        ),
+        Tool(
+            name="record_invoice_payment",
+            description="Record a manual payment on an invoice (marks it paid or partially paid). Amount defaults to the full balance due, date to today, method to BANK_TRANSFER, account to the first Cash & Bank account.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_number": {"type": "string", "description": "Invoice number, e.g. '212'"},
+                    "amount": {"type": "string", "description": "Amount paid (optional, defaults to balance due)"},
+                    "payment_date": {"type": "string", "description": "YYYY-MM-DD (optional, defaults to today)"},
+                    "payment_method": {"type": "string", "enum": ["BANK_TRANSFER", "CASH", "CHEQUE", "CREDIT_CARD", "OTHER", "PAYPAL", "UNSPECIFIED"], "description": "Optional, defaults to BANK_TRANSFER"},
+                    "account_name": {"type": "string", "description": "Cash & Bank account receiving the payment (optional)"},
+                    "memo": {"type": "string", "description": "Notes (optional)"}
+                },
+                "required": ["invoice_number"],
+                "additionalProperties": False
+            }
+        ),
+        Tool(
             name="debug_accounts",
             description="Debug tool: List ALL accounts with their types and subtypes to help diagnose account detection issues",
             inputSchema={
@@ -1509,6 +1626,68 @@ async def handle_call_tool(name: str, arguments: dict) -> list[TextContent]:
                 result += f"  - ID: `{node.get('id', 'N/A')}`\n\n"
 
             return [TextContent(type="text", text=result)]
+
+        elif name == "list_invoice_payments":
+            if not wave_client.business_id:
+                return [TextContent(type="text", text="Error: No business selected. Use set_business tool first.")]
+            invoice_number = str(arguments["invoice_number"])
+            invoice_id = await wave_client.find_invoice_id(wave_client.business_id, invoice_number)
+            if not invoice_id:
+                return [TextContent(type="text", text=f"❌ Invoice {invoice_number} not found.")]
+            inv = await wave_client.get_invoice_payments(wave_client.business_id, invoice_id)
+            payments = inv.get("payments") or []
+            result = f"🧾 **Invoice {inv.get('invoiceNumber')}** — {inv.get('status')} — {(inv.get('customer') or {}).get('name', '')}\n"
+            result += f"  - Total: {(inv.get('total') or {}).get('value')} | Due: {(inv.get('amountDue') or {}).get('value')}\n\n"
+            if not payments:
+                result += "No payments recorded on this invoice."
+            for pay in payments:
+                result += f"**Payment** `{pay.get('id')}`\n"
+                result += f"  - Date: {pay.get('paymentDate')} | Amount: {pay.get('amount')}\n"
+                result += f"  - Method: {pay.get('paymentMethod')} | Provider: {pay.get('paymentProvider')} | Origin: {pay.get('origin')}\n"
+                result += f"  - Account: {(pay.get('account') or {}).get('name')} | Memo: {pay.get('memo')}\n"
+                result += f"  - Recorded: {pay.get('createdAt')} | Active: {pay.get('active')}\n\n"
+            return [TextContent(type="text", text=result)]
+
+        elif name == "delete_invoice_payment":
+            if not wave_client.business_id:
+                return [TextContent(type="text", text="Error: No business selected. Use set_business tool first.")]
+            out = await wave_client.delete_invoice_payment(arguments["payment_id"])
+            if out.get("didSucceed"):
+                return [TextContent(type="text", text=f"✅ Payment `{arguments['payment_id']}` deleted.")]
+            return [TextContent(type="text", text=f"❌ Wave refused the deletion: {out.get('inputErrors')}")]
+
+        elif name == "record_invoice_payment":
+            if not wave_client.business_id:
+                return [TextContent(type="text", text="Error: No business selected. Use set_business tool first.")]
+            from datetime import date as _date
+            invoice_number = str(arguments["invoice_number"])
+            invoice_id = await wave_client.find_invoice_id(wave_client.business_id, invoice_number)
+            if not invoice_id:
+                return [TextContent(type="text", text=f"❌ Invoice {invoice_number} not found.")]
+            inv = await wave_client.get_invoice_payments(wave_client.business_id, invoice_id)
+            amount = arguments.get("amount") or str((inv.get("amountDue") or {}).get("value", "0")).replace(",", "")
+            if float(amount) <= 0:
+                return [TextContent(type="text", text=f"❌ Invoice {invoice_number} has no balance due.")]
+            banks = [a for a in await wave_client.get_anchor_accounts(wave_client.business_id)
+                     if (a.get("subtype") or {}).get("name") == "Cash & Bank"]
+            if not banks:
+                return [TextContent(type="text", text="❌ No Cash & Bank account found.")]
+            account = banks[0]
+            wanted = arguments.get("account_name")
+            if wanted:
+                match = [a for a in banks if wanted.lower() in a["name"].lower()]
+                if not match:
+                    return [TextContent(type="text", text=f"❌ Account '{wanted}' not found. Available: {', '.join(a['name'] for a in banks)}")]
+                account = match[0]
+            out = await wave_client.record_invoice_payment(
+                invoice_id, account["id"], amount,
+                arguments.get("payment_date") or _date.today().isoformat(),
+                arguments.get("payment_method") or "BANK_TRANSFER",
+                arguments.get("memo"))
+            if out.get("didSucceed"):
+                pay = out.get("invoicePayment") or {}
+                return [TextContent(type="text", text=f"✅ Payment recorded on invoice {invoice_number}: {pay.get('amount')} on {pay.get('paymentDate')} ({pay.get('paymentMethod')}) into {account['name']}. Payment ID: `{pay.get('id')}`")]
+            return [TextContent(type="text", text=f"❌ Wave refused the payment: {out.get('inputErrors')}")]
 
         elif name == "download_invoice_pdf":
             if not wave_client.business_id:
